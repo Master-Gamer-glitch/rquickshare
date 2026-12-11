@@ -19,6 +19,10 @@ pub struct SendInfo {
     pub name: String,
     pub addr: String,
     pub ob: OutboundPayload,
+    /// Name the receiver shows as the sender. Defaults to this machine's hostname.
+    #[serde(default)]
+    #[ts(optional)]
+    pub sender_name: Option<String>,
 }
 
 pub struct TcpServer {
@@ -123,6 +127,7 @@ impl TcpServer {
                 device_type: crate::DeviceType::Unknown,
                 name: si.name,
             },
+            si.sender_name,
         );
 
         // Send connection request
