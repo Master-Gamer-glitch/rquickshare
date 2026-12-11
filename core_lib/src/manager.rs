@@ -5,7 +5,7 @@ use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
 use ts_rs::TS;
 
-use crate::channel::{ChannelDirection, ChannelMessage};
+use crate::channel::{ChannelDirection, ChannelMessage, TransferType};
 use crate::errors::AppError;
 use crate::hdl::{InboundRequest, OutboundPayload, OutboundRequest, State};
 use crate::utils::RemoteDeviceInfo;
@@ -115,7 +115,20 @@ impl TcpServer {
     /// To be called inside a separate task if we want to handle concurrency
     pub async fn connect(&self, ctk: CancellationToken, si: SendInfo) -> Result<(), anyhow::Error> {
         debug!("{INNER_NAME}: Connecting to: {}", si.addr);
-        let socket = TcpStream::connect(si.addr.clone()).await?;
+        let socket = match TcpStream::connect(si.addr.clone()).await {
+            Ok(socket) => socket,
+            Err(e) => {
+                // Otherwise the frontend waits for a state that never comes.
+                let _ = self.sender.send(ChannelMessage {
+                    id: si.id,
+                    direction: ChannelDirection::LibToFront,
+                    rtype: Some(TransferType::Outbound),
+                    state: Some(State::Disconnected),
+                    ..Default::default()
+                });
+                return Err(e.into());
+            }
+        };
 
         let mut or = OutboundRequest::new(
             self.endpoint_id,
