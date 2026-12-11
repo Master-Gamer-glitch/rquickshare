@@ -130,8 +130,18 @@ impl TcpServer {
             }
         };
 
+        // Under another name, connect as another endpoint: receivers drop a connection whose
+        // name doesn't match what this endpoint id advertises.
+        let endpoint_id = match si.sender_name {
+            Some(_) => {
+                use rand::{distr::Alphanumeric, Rng};
+                let id: Vec<u8> = rand::rng().sample_iter(Alphanumeric).take(4).collect();
+                id[..4].try_into()?
+            }
+            None => self.endpoint_id,
+        };
         let mut or = OutboundRequest::new(
-            self.endpoint_id,
+            endpoint_id,
             socket,
             si.id,
             self.sender.clone(),
