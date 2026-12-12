@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use tokio::sync::broadcast::{Receiver, Sender};
 
 use super::{InnerState, State};
 use crate::channel::{ChannelAction, ChannelDirection, ChannelMessage};
-use crate::hdl::info::{InternalFileInfo, TransferMetadata};
+use crate::hdl::info::{InternalFileInfo, TransferFile, TransferMetadata};
 use crate::hdl::{TextPayloadInfo, TextPayloadType};
 use crate::location_nearby_connections::payload_transfer_frame::{
     payload_header, PacketType, PayloadChunk, PayloadHeader,
@@ -46,6 +47,25 @@ type HmacSha256 = Hmac<Sha256>;
 
 const SANE_FRAME_LENGTH: i32 = 5 * 1024 * 1024;
 const SANITY_DURATION: Duration = Duration::from_micros(10);
+
+/// Where to write a file the sender calls `name`: inside `dir` whatever the name says (it comes
+/// from the remote device), and not over an existing file or one already picked for this
+/// transfer.
+fn unique_destination(dir: &Path, name: &str, taken: &HashSet<PathBuf>) -> PathBuf {
+    let name = match Path::new(name).file_name().and_then(|n| n.to_str()) {
+        Some(n) if !n.is_empty() => n,
+        _ => "file",
+    };
+
+    let mut dest = dir.join(name);
+    let mut counter = 1;
+    while dest.exists() || taken.contains(&dest) {
+        dest = dir.join(format!("{}_{}", counter, name));
+        counter += 1;
+    }
+
+    dest
+}
 
 #[derive(Debug)]
 pub struct InboundRequest {
@@ -831,31 +851,26 @@ impl InboundRequest {
 
         if !introduction.file_metadata.is_empty() && introduction.text_metadata.is_empty() {
             trace!("process_introduction: handling file_metadata");
+            let download_dir = get_download_dir(&self.download_path);
             let mut files_name = Vec::with_capacity(introduction.file_metadata.len());
+            let mut file_details = Vec::with_capacity(introduction.file_metadata.len());
+            let mut taken = HashSet::new();
             let mut total_bytes: u64 = 0;
 
             for file in &introduction.file_metadata {
                 info!("File name: {}", file.name());
 
-                let mut dest = get_download_dir(&self.download_path);
-                dest.push(file.name());
-
+                let dest = unique_destination(&download_dir, file.name(), &taken);
                 info!("Destination: {:?}", dest);
-                if dest.exists() {
-                    let mut counter = 1;
-                    dest.pop();
+                taken.insert(dest.clone());
 
-                    loop {
-                        dest.push(format!("{}_{}", counter, file.name()));
-                        if !dest.exists() {
-                            break;
-                        }
-                        dest.pop();
-                        counter += 1;
-                    }
-
-                    info!("New destination: {:?}", dest);
-                }
+                let size = file.size().max(0) as u64;
+                file_details.push(TransferFile {
+                    name: file.name().to_owned(),
+                    size,
+                    mime_type: file.mime_type().to_owned(),
+                    destination: dest.to_string_lossy().into_owned(),
+                });
 
                 let info = InternalFileInfo {
                     payload_id: file.payload_id(),
@@ -864,7 +879,7 @@ impl InboundRequest {
                     total_size: file.size(),
                     file: None,
                 };
-                total_bytes += info.total_size as u64;
+                total_bytes += size;
                 self.state.transferred_files.insert(file.payload_id(), info);
                 files_name.push(file.name().to_owned());
             }
@@ -872,13 +887,14 @@ impl InboundRequest {
             let metadata = TransferMetadata {
                 id: self.state.id.clone(),
                 destination: Some(
-                    get_download_dir(&self.download_path)
+                    download_dir
                         .into_os_string()
                         .into_string()
                         .map_err(|_| anyhow!("failed to convert PathBuf to String"))?,
                 ),
                 source: self.state.remote_device_info.clone(),
                 files: Some(files_name),
+                file_details: Some(file_details),
                 pin_code: self.state.pin_code.clone(),
                 text_description: None,
                 total_bytes,
@@ -1013,6 +1029,9 @@ impl InboundRequest {
         for id in ids {
             let mfi = self.state.transferred_files.get_mut(&id).unwrap();
 
+            if let Some(dir) = mfi.file_url.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
             let file = File::create(&mfi.file_url)?;
             info!("Created file: {:?}", &file);
             mfi.file = Some(file);
@@ -1353,5 +1372,29 @@ impl InboundRequest {
         // some spare time to process channel's message. Otherwise it
         // get spammed by new requests. Currently set to 10 micro secs.
         tokio::time::sleep(SANITY_DURATION).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destinations_stay_in_dir_and_dont_collide() {
+        let dir = std::env::temp_dir().join(format!("rqs-dest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"").unwrap();
+        let mut taken = HashSet::new();
+
+        assert_eq!(unique_destination(&dir, "b.txt", &taken), dir.join("b.txt"));
+        assert_eq!(unique_destination(&dir, "a.txt", &taken), dir.join("1_a.txt"));
+        taken.insert(dir.join("b.txt"));
+        assert_eq!(unique_destination(&dir, "b.txt", &taken), dir.join("1_b.txt"));
+        assert_eq!(unique_destination(&dir, "../../etc/x", &taken), dir.join("x"));
+        assert_eq!(unique_destination(&dir, "/etc/passwd", &taken), dir.join("passwd"));
+        assert_eq!(unique_destination(&dir, "..", &taken), dir.join("file"));
+        assert_eq!(unique_destination(&dir, "", &taken), dir.join("file"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

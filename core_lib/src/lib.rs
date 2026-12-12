@@ -28,6 +28,7 @@ mod hdl;
 mod manager;
 mod utils;
 
+pub use hdl::info::{TransferFile, TransferMetadata};
 pub use hdl::{EndpointInfo, OutboundPayload, State, Visibility};
 pub use manager::SendInfo;
 pub use utils::DeviceType;
@@ -333,6 +334,7 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::*;
+    use crate::channel::ChannelMessage;
     use crate::location_nearby_connections::OfflineFrame;
 
     fn receiver(name: &str, endpoint_id: Option<[u8; 4]>) -> RQS {
@@ -343,6 +345,19 @@ mod tests {
             download_path: Some(std::env::temp_dir()),
             ..Default::default()
         })
+    }
+
+    async fn next_inbound(
+        msgs: &mut broadcast::Receiver<ChannelMessage>,
+        state: State,
+    ) -> ChannelMessage {
+        loop {
+            let m = msgs.recv().await.unwrap();
+            let inbound = m.rtype == Some(channel::TransferType::Inbound);
+            if inbound && m.state.as_ref() == Some(&state) {
+                return m;
+            }
+        }
     }
 
     async fn accepts(port: u16) -> bool {
@@ -422,6 +437,81 @@ mod tests {
         assert_eq!(&info[18..18 + info[17] as usize], "StarrLord".as_bytes());
 
         rqs.stop().await;
+    }
+
+    // One instance sends a file to another over loopback: the receiver's consent message names
+    // the sender and lists each file with its size, and accepting writes it to its own dir.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn inbound_consent_carries_file_details() {
+        use crate::channel::{ChannelAction, ChannelDirection};
+
+        let dir = std::env::temp_dir().join(format!("rqs-inbound-{}", std::process::id()));
+        let spool = dir.join("spool");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("hello.txt");
+        std::fs::write(&src, b"hello quick share").unwrap();
+
+        let mut tx = RQS::new_with(RqsConfig {
+            device_name: Some("Sender Tab".into()),
+            device_type: DeviceType::Tablet,
+            ..Default::default()
+        });
+        let mut rx = receiver("StarrLord", None);
+        rx.set_download_path(Some(spool.clone()));
+        let (send, _) = tx.run().await.unwrap();
+        rx.run().await.unwrap();
+        let mut rx_msgs = rx.message_sender.subscribe();
+
+        send.send(SendInfo {
+            id: "out".into(),
+            name: "StarrLord".into(),
+            addr: format!("127.0.0.1:{}", rx.local_port().unwrap()),
+            ob: OutboundPayload::Files(vec![src.to_string_lossy().into_owned()]),
+            sender_name: None,
+        })
+        .await
+        .unwrap();
+
+        let consent = tokio::time::timeout(
+            Duration::from_secs(10),
+            next_inbound(&mut rx_msgs, State::WaitingForUserConsent),
+        )
+        .await
+        .unwrap();
+        let meta = consent.meta.clone().unwrap();
+        let source = meta.source.unwrap();
+        assert_eq!(source.name, "Sender Tab");
+        assert_eq!(source.device_type, DeviceType::Tablet);
+        assert_eq!(meta.files, Some(vec!["hello.txt".to_owned()]));
+        assert_eq!(meta.total_bytes, 17);
+        assert!(meta.pin_code.is_some());
+        let files = meta.file_details.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "hello.txt");
+        assert_eq!(files[0].size, 17);
+        assert_eq!(files[0].mime_type, "text/plain");
+        assert_eq!(files[0].destination, spool.join("hello.txt").to_string_lossy());
+
+        rx.message_sender
+            .send(ChannelMessage {
+                id: consent.id,
+                direction: ChannelDirection::FrontToLib,
+                action: Some(ChannelAction::AcceptTransfer),
+                ..Default::default()
+            })
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            next_inbound(&mut rx_msgs, State::Finished),
+        )
+        .await
+        .unwrap();
+        let received = std::fs::read(spool.join("hello.txt")).unwrap();
+        assert_eq!(received, b"hello quick share");
+
+        tx.stop().await;
+        rx.stop().await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Needs a network with multicast; run with `cargo test -- --ignored`.
