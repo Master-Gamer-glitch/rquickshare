@@ -4240,7 +4240,6 @@ dependencies = [
  "mdns-sd",
  "mime_guess",
  "num-bigint",
- "once_cell",
  "p256",
  "prost",
  "prost-build",

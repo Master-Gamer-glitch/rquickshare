@@ -46,7 +46,7 @@ use crate::sharing_nearby::{
 };
 use crate::utils::{
     encode_point, gen_ecdsa_keypair, gen_random, hkdf_extract_expand, stream_read_exact,
-    to_four_digit_string, DeviceType, RemoteDeviceInfo,
+    to_four_digit_string, RemoteDeviceInfo,
 };
 use crate::{location_nearby_connections, sharing_nearby};
 
@@ -73,7 +73,8 @@ pub struct OutboundRequest {
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
     payload: OutboundPayload,
-    sender_name: Option<String>,
+    /// How this side presents itself in the connection request.
+    local: RemoteDeviceInfo,
     /// Payload id of the text announced in the introduction (Url and Text payloads).
     text_payload_id: Option<i64>,
 }
@@ -86,7 +87,7 @@ impl OutboundRequest {
         sender: Sender<ChannelMessage>,
         payload: OutboundPayload,
         rdi: RemoteDeviceInfo,
-        sender_name: Option<String>,
+        local: RemoteDeviceInfo,
     ) -> Self {
         let receiver = sender.subscribe();
         let (files, text_type, text) = match &payload {
@@ -118,7 +119,7 @@ impl OutboundRequest {
             sender,
             receiver,
             payload,
-            sender_name,
+            local,
             text_payload_id: None,
         }
     }
@@ -236,10 +237,7 @@ impl OutboundRequest {
     }
 
     pub async fn send_connection_request(&mut self) -> Result<(), anyhow::Error> {
-        let name = match &self.sender_name {
-            Some(name) => name.clone(),
-            None => sys_metrics::host::get_hostname()?,
-        };
+        let name = self.local.name.clone();
         let request = location_nearby_connections::OfflineFrame {
             version: Some(location_nearby_connections::offline_frame::Version::V1.into()),
             v1: Some(location_nearby_connections::V1Frame {
@@ -252,7 +250,7 @@ impl OutboundRequest {
                     endpoint_info: Some(
                         RemoteDeviceInfo {
                             name,
-                            device_type: DeviceType::Laptop,
+                            device_type: self.local.device_type.clone(),
                         }
                         .serialize(),
                     ),

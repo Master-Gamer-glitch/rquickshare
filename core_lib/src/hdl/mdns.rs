@@ -46,11 +46,14 @@ impl MDnsServer {
     pub fn new(
         endpoint_id: [u8; 4],
         service_port: u16,
+        device_name: &str,
+        device_type: DeviceType,
         ble_receiver: Receiver<()>,
         visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
         visibility_receiver: watch::Receiver<Visibility>,
     ) -> Result<Self, anyhow::Error> {
-        let service_info = Self::build_service(endpoint_id, service_port, DeviceType::Laptop)?;
+        let service_info =
+            Self::build_service(endpoint_id, service_port, device_name, device_type)?;
 
         Ok(Self {
             daemon: ServiceDaemon::new()?,
@@ -62,6 +65,18 @@ impl MDnsServer {
     }
 
     pub async fn run(&mut self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
+        let r = self.serve(ctk).await;
+
+        // Each instance owns its daemon (and its thread); stop it so that starting and stopping
+        // instances doesn't leak threads or keep answering for a stopped instance.
+        if let Ok(receiver) = self.daemon.shutdown() {
+            let _ = receiver.recv_async().await;
+        }
+
+        r
+    }
+
+    async fn serve(&mut self, ctk: CancellationToken) -> Result<(), anyhow::Error> {
         info!("{INNER_NAME}: service starting");
         let monitor = self.daemon.monitor()?;
         let ble_receiver = &mut self.ble_receiver;
@@ -88,7 +103,7 @@ impl MDnsServer {
                         self.daemon.register(self.service_info.clone())?;
                     } else if visibility == Visibility::Invisible {
                         let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
-                        let _ = receiver.recv();
+                        let _ = receiver.recv_async().await;
                     } else if visibility == Visibility::Temporarily {
                         self.daemon.register(self.service_info.clone())?;
                         interval.reset();
@@ -115,7 +130,7 @@ impl MDnsServer {
                     }
 
                     let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
-                    let _ = receiver.recv();
+                    let _ = receiver.recv_async().await;
                     let _ = self.visibility_sender.lock().unwrap().send(Visibility::Invisible);
                 }
             }
@@ -123,7 +138,7 @@ impl MDnsServer {
 
         // Unregister the mDNS service - we're shutting down
         let receiver = self.daemon.unregister(self.service_info.get_fullname())?;
-        if let Ok(event) = receiver.recv() {
+        if let Ok(event) = receiver.recv_async().await {
             info!("MDnsServer: service unregistered: {:?}", &event);
         }
 
@@ -133,12 +148,15 @@ impl MDnsServer {
     fn build_service(
         endpoint_id: [u8; 4],
         service_port: u16,
+        device_name: &str,
         device_type: DeviceType,
     ) -> Result<ServiceInfo, anyhow::Error> {
         let name = gen_mdns_name(endpoint_id);
+        // The mDNS host stays this machine's hostname (it only names the A records); the name
+        // Quick Share displays travels in the "n" property.
         let hostname = sys_metrics::host::get_hostname()?;
-        info!("Broadcasting with: {hostname}");
-        let endpoint_info = gen_mdns_endpoint_info(device_type as u8, &hostname);
+        info!("Broadcasting as {device_name:?} ({device_type:?}) on {hostname}");
+        let endpoint_info = gen_mdns_endpoint_info(device_type as u8, device_name);
 
         let properties = [("n", endpoint_info)];
         let si = ServiceInfo::new(
@@ -152,5 +170,24 @@ impl MDnsServer {
         .enable_addr_auto(AddrType::V4);
 
         Ok(si)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::parse_mdns_endpoint_info;
+
+    #[test]
+    fn service_advertises_configured_name_and_type() {
+        let si =
+            MDnsServer::build_service(*b"ABCD", 4242, "StarrLord ✨", DeviceType::Phone).unwrap();
+        let n = si.get_property_val_str("n").unwrap();
+
+        let (device_type, name) = parse_mdns_endpoint_info(n).unwrap();
+        assert_eq!(name, "StarrLord ✨");
+        assert_eq!(device_type, DeviceType::Phone);
+        assert_eq!(si.get_port(), 4242);
+        assert!(si.get_fullname().starts_with(&gen_mdns_name(*b"ABCD")));
     }
 }

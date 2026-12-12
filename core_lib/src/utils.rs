@@ -1,5 +1,6 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 use anyhow::anyhow;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -17,7 +18,6 @@ use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use ts_rs::TS;
 
-use crate::CUSTOM_DOWNLOAD;
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Serialize, TS)]
 #[ts(export)]
@@ -96,7 +96,12 @@ pub fn gen_mdns_endpoint_info(device_type: u8, device_name: &str) -> String {
     let unknown_bytes = rand::rng().random::<[u8; 16]>();
     record.extend_from_slice(&unknown_bytes);
 
-    let device_name = device_name.as_bytes();
+    // The length is a single byte: cut overlong names at a char boundary instead of wrapping.
+    let mut end = device_name.len().min(255);
+    while !device_name.is_char_boundary(end) {
+        end -= 1;
+    }
+    let device_name = device_name[..end].as_bytes();
     let length = device_name.len() as u8;
     record.push(length);
     record.extend_from_slice(device_name);
@@ -182,16 +187,11 @@ pub fn gen_random(size: usize) -> Vec<u8> {
     data
 }
 
-pub fn get_download_dir() -> PathBuf {
-    let cdown = CUSTOM_DOWNLOAD.read();
-    match cdown {
-        Ok(mg) => {
-            if mg.is_some() {
-                return mg.as_ref().unwrap().to_path_buf();
-            }
-        }
-        Err(_) => {
-            // TODO
+/// The instance's custom download directory, or the user's Downloads folder.
+pub fn get_download_dir(custom: &RwLock<Option<PathBuf>>) -> PathBuf {
+    if let Ok(guard) = custom.read() {
+        if let Some(p) = guard.as_ref() {
+            return p.to_path_buf();
         }
     }
 
@@ -235,5 +235,14 @@ mod tests {
 
         assert_eq!(parse_info.1, device_name);
         assert_eq!(parse_info.0, device_type);
+    }
+
+    #[test]
+    fn test_mdns_info_truncates_long_names() {
+        let long = "✨".repeat(100); // 300 bytes
+        let info = gen_mdns_endpoint_info(DeviceType::Phone as u8, &long);
+        let (_, name) = parse_mdns_endpoint_info(&info).unwrap();
+
+        assert_eq!(name, "✨".repeat(85)); // 255 bytes
     }
 }

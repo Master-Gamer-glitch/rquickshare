@@ -124,6 +124,11 @@ impl MDnsDiscovery {
             }
         }
 
+        // Stop this discovery's own daemon thread.
+        if let Ok(receiver) = self.daemon.shutdown() {
+            let _ = receiver.recv_async().await;
+        }
+
         Ok(())
     }
 }

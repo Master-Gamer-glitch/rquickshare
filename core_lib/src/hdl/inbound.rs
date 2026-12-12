@@ -1,5 +1,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -51,10 +53,16 @@ pub struct InboundRequest {
     pub state: InnerState,
     sender: Sender<ChannelMessage>,
     receiver: Receiver<ChannelMessage>,
+    download_path: Arc<RwLock<Option<PathBuf>>>,
 }
 
 impl InboundRequest {
-    pub fn new(socket: TcpStream, id: String, sender: Sender<ChannelMessage>) -> Self {
+    pub fn new(
+        socket: TcpStream,
+        id: String,
+        sender: Sender<ChannelMessage>,
+        download_path: Arc<RwLock<Option<PathBuf>>>,
+    ) -> Self {
         let receiver = sender.subscribe();
 
         Self {
@@ -69,6 +77,7 @@ impl InboundRequest {
             },
             sender,
             receiver,
+            download_path,
         }
     }
 
@@ -828,7 +837,7 @@ impl InboundRequest {
             for file in &introduction.file_metadata {
                 info!("File name: {}", file.name());
 
-                let mut dest = get_download_dir();
+                let mut dest = get_download_dir(&self.download_path);
                 dest.push(file.name());
 
                 info!("Destination: {:?}", dest);
@@ -863,7 +872,7 @@ impl InboundRequest {
             let metadata = TransferMetadata {
                 id: self.state.id.clone(),
                 destination: Some(
-                    get_download_dir()
+                    get_download_dir(&self.download_path)
                         .into_os_string()
                         .into_string()
                         .map_err(|_| anyhow!("failed to convert PathBuf to String"))?,

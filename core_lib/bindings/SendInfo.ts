@@ -3,6 +3,7 @@ import type { OutboundPayload } from "./OutboundPayload";
 
 export type SendInfo = { id: string, name: string, addr: string, ob: OutboundPayload, 
 /**
- * Name the receiver shows as the sender. Defaults to this machine's hostname.
+ * Name the receiver shows as the sender. Defaults to this instance's device name (the
+ * machine's hostname unless `RqsConfig::device_name` is set).
  */
 sender_name?: string, };

@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::Sender;
@@ -19,7 +22,8 @@ pub struct SendInfo {
     pub name: String,
     pub addr: String,
     pub ob: OutboundPayload,
-    /// Name the receiver shows as the sender. Defaults to this machine's hostname.
+    /// Name the receiver shows as the sender. Defaults to this instance's device name (the
+    /// machine's hostname unless `RqsConfig::device_name` is set).
     #[serde(default)]
     #[ts(optional)]
     pub sender_name: Option<String>,
@@ -30,6 +34,9 @@ pub struct TcpServer {
     tcp_listener: TcpListener,
     sender: Sender<ChannelMessage>,
     connect_receiver: Receiver<SendInfo>,
+    /// Name and device type this instance presents.
+    local: RemoteDeviceInfo,
+    download_path: Arc<RwLock<Option<PathBuf>>>,
 }
 
 impl TcpServer {
@@ -38,12 +45,16 @@ impl TcpServer {
         tcp_listener: TcpListener,
         sender: Sender<ChannelMessage>,
         connect_receiver: Receiver<SendInfo>,
+        local: RemoteDeviceInfo,
+        download_path: Arc<RwLock<Option<PathBuf>>>,
     ) -> Result<Self, anyhow::Error> {
         Ok(Self {
             endpoint_id,
             tcp_listener,
             sender,
             connect_receiver,
+            local,
+            download_path,
         })
     }
 
@@ -70,9 +81,10 @@ impl TcpServer {
                             trace!("{INNER_NAME}: new client: {remote_addr}");
                             let esender = self.sender.clone();
                             let csender = self.sender.clone();
+                            let download_path = self.download_path.clone();
 
                             tokio::spawn(async move {
-                                let mut ir = InboundRequest::new(socket, remote_addr.to_string(), csender);
+                                let mut ir = InboundRequest::new(socket, remote_addr.to_string(), csender, download_path);
 
                                 loop {
                                     match ir.handle().await {
@@ -133,12 +145,16 @@ impl TcpServer {
         // Under another name, connect as another endpoint: receivers drop a connection whose
         // name doesn't match what this endpoint id advertises.
         let endpoint_id = match si.sender_name {
-            Some(_) => {
+            Some(ref name) if *name != self.local.name => {
                 use rand::{distr::Alphanumeric, Rng};
                 let id: Vec<u8> = rand::rng().sample_iter(Alphanumeric).take(4).collect();
                 id[..4].try_into()?
             }
-            None => self.endpoint_id,
+            _ => self.endpoint_id,
+        };
+        let local = RemoteDeviceInfo {
+            name: si.sender_name.unwrap_or_else(|| self.local.name.clone()),
+            device_type: self.local.device_type.clone(),
         };
         let mut or = OutboundRequest::new(
             endpoint_id,
@@ -150,7 +166,7 @@ impl TcpServer {
                 device_type: crate::DeviceType::Unknown,
                 name: si.name,
             },
-            si.sender_name,
+            local,
         );
 
         // Send connection request
